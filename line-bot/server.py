@@ -7,9 +7,12 @@ import json
 import logging
 import os
 import re
+import smtplib
 import sqlite3
+import ssl
 import time
 from contextlib import contextmanager
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
@@ -195,7 +198,53 @@ def validate_field(field, value):
         return "請提供訂位人姓名。"
     elif field == "contact" and not value:
         return "請提供電話或其他聯絡方式。"
+    elif field == "contact" and "@" in value and not is_email_address(value):
+        return "Email 格式不正確，請重新輸入；若使用電話則不需包含 @。"
     return ""
+
+
+def is_email_address(value):
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+
+
+def send_confirmation_email(
+    email_address, customer_name, reservation_date, reservation_time, party_size
+):
+    smtp_host = os.environ.get("SMTP_HOST", "")
+    sender = os.environ.get("SMTP_FROM_EMAIL", "")
+    if not smtp_host or not sender:
+        raise RuntimeError("SMTP_HOST and SMTP_FROM_EMAIL must be configured")
+
+    username = os.environ.get("SMTP_USERNAME", "")
+    password = os.environ.get("SMTP_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "SMTP_USERNAME and SMTP_PASSWORD must be configured together"
+        )
+
+    message = EmailMessage()
+    message["Subject"] = "餐廳訂位確認"
+    message["From"] = sender
+    message["To"] = email_address
+    message.set_content(
+        f"{customer_name} 您好：\n\n"
+        f"您的訂位已確認：{reservation_date} {reservation_time}，"
+        f"{party_size} 人。\n期待您的光臨！"
+    )
+
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    use_ssl = os.environ.get("SMTP_USE_SSL", "").lower() in ("1", "true", "yes")
+    smtp_factory = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    smtp_options = {"timeout": 10}
+    if use_ssl:
+        smtp_options["context"] = ssl.create_default_context()
+
+    with smtp_factory(smtp_host, port, **smtp_options) as smtp:
+        if not use_ssl:
+            smtp.starttls(context=ssl.create_default_context())
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
 
 
 def next_prompt(conversation):
@@ -206,10 +255,10 @@ def next_prompt(conversation):
         conversation["stage"] = field
         prompts = {
             "date": "請提供訂位日期（YYYY-MM-DD，例如 2026-12-08）。",
-            "time": "請提供訂位時間（24 小時制 HH:MM，例如 12:30）。營業時間為 11:30–14:30、17:00–20:00。",
+            "time": "請提供訂位時間（24 小時制 HH:MM，例如 12:30）。營業時間為 11:30–14:30、17:00–20:00；最晚須於打烊前 20 分鐘訂位（14:10、19:40）。",
             "party_size": "請問用餐人數？（1–24 人）",
             "name": "請提供訂位人姓名。",
-            "contact": "請提供聯絡電話或其他聯絡方式。",
+            "contact": "請提供聯絡電話或 Email（提供 Email 才能收到訂位確認信）。",
             "note": "有特殊需求或備註嗎？若沒有請回覆「無」。",
         }
         return prompts[field]
@@ -246,19 +295,22 @@ def reservation_interval(reservation_date, reservation_time):
     return start, start + datetime.timedelta(minutes=DINING_MINUTES)
 
 
-def opening_window(start, end):
+def reservation_time_is_open(start):
     windows = (
-        (datetime.time(11, 30), datetime.time(14, 30)),
-        (datetime.time(17, 0), datetime.time(20, 0)),
+        (datetime.time(11, 30), datetime.time(14, 10)),
+        (datetime.time(17, 0), datetime.time(19, 40)),
     )
-    return any(start.time() >= opening and end.time() <= closing for opening, closing in windows)
+    return any(
+        opening <= start.time() <= last_reservation
+        for opening, last_reservation in windows
+    )
 
 
 def available_tables(connection, reservation_date, reservation_time):
     requested_start, requested_end = reservation_interval(
         reservation_date, reservation_time
     )
-    if not opening_window(requested_start, requested_end):
+    if not reservation_time_is_open(requested_start):
         return None, 0
 
     occupied = set()
@@ -305,8 +357,8 @@ def create_reservation(connection, line_user_id, conversation):
         conversation["stage"] = "time"
         save_conversation(connection, conversation)
         return (
-            "這個時間不在營業時段內，或 90 分鐘用餐時間會超過打烊時間。"
-            "請直接輸入其他時間；可選 11:30–13:00 或 17:00–18:30。"
+            "這個時間不在營業時段內，或距離打烊不到 20 分鐘。"
+            "請輸入其他時間；最晚可訂 14:10 或 19:40。"
         )
 
     assigned = choose_tables(free_tables, int(conversation["draft_party_size"]))
@@ -351,6 +403,8 @@ def create_reservation(connection, line_user_id, conversation):
         ),
     )
     party_size = int(conversation["draft_party_size"])
+    customer_name = conversation["draft_name"]
+    email_address = conversation["draft_contact"]
     reset_draft(conversation)
     save_conversation(connection, conversation)
     if status == "waiting":
@@ -358,9 +412,22 @@ def create_reservation(connection, line_user_id, conversation):
             f"已登記候補：{reservation_date} {reservation_time}，{party_size} 人。"
             f"目前預估等候約 {wait_minutes} 分鐘；餐廳會以您提供的聯絡方式與您確認。"
         )
-    return (
-        f"訂位成功！{reservation_date} {reservation_time}，{party_size} 人。"
-    )
+    response = f"訂位成功！{reservation_date} {reservation_time}，{party_size} 人。"
+    if is_email_address(email_address):
+        try:
+            send_confirmation_email(
+                email_address,
+                customer_name,
+                reservation_date,
+                reservation_time,
+                party_size,
+            )
+        except (OSError, RuntimeError, ValueError, smtplib.SMTPException):
+            logger.exception("Could not send reservation confirmation email")
+            response += " Email 確認信寄送失敗，但訂位已保留，請聯絡餐廳確認。"
+        else:
+            response += " 訂位確認信已寄至您提供的 Email。"
+    return response
 
 
 def process_text(connection, line_user_id, text):
@@ -453,16 +520,16 @@ def process_text(connection, line_user_id, text):
         and conversation["draft_date"]
         and conversation["draft_time"]
     ):
-        start, end = reservation_interval(
+        start, _ = reservation_interval(
             conversation["draft_date"], conversation["draft_time"]
         )
-        if not opening_window(start, end):
+        if not reservation_time_is_open(start):
             conversation["draft_time"] = ""
             conversation["stage"] = "time"
             save_conversation(connection, conversation)
             return (
-                "這個時間不在營業時段內，或 90 分鐘用餐時間會超過打烊時間。"
-                "請重新輸入時間；可選 11:30–13:00 或 17:00–18:30。"
+                "這個時間不在營業時段內，或距離打烊不到 20 分鐘。"
+                "請重新輸入時間；最晚可訂 14:10 或 19:40。"
             )
 
     if (
@@ -480,7 +547,7 @@ def process_text(connection, line_user_id, text):
             conversation["draft_time"] = ""
             conversation["stage"] = "time"
             save_conversation(connection, conversation)
-            return "這個時間不在營業時段內，請重新輸入營業時間內的時間。"
+            return "這個時間不在營業時段內，或距離打烊不到 20 分鐘，請重新輸入。"
         if not choose_tables(free_tables, int(conversation["draft_party_size"])):
             wait_minutes = max(10, ((overlapping_groups + 1) // 2) * 10)
             conversation["draft_waitlist_accepted"] = 0
@@ -551,6 +618,15 @@ def admin_authorized(headers):
     )
 
 
+def admin_origin_allowed(origin):
+    allowed_origins = {
+        value.strip().rstrip("/")
+        for value in os.environ.get("ADMIN_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    }
+    return origin in allowed_origins
+
+
 def get_admin_data(reservation_date):
     with database_session() as connection:
         rows = connection.execute(
@@ -581,6 +657,31 @@ def get_admin_data(reservation_date):
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
+    def add_admin_cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        if not admin_origin_allowed(origin):
+            return False
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        return True
+
+    def do_OPTIONS(self):
+        if urlparse(self.path).path != "/api/reservations":
+            self.send_error(404)
+            return
+        if not self.headers.get("Origin") or not admin_origin_allowed(
+            self.headers.get("Origin", "")
+        ):
+            self.send_error(403)
+            return
+        self.send_response(204)
+        self.add_admin_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/health":
@@ -589,25 +690,26 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             self.serve_file("index.html")
             return
-        if parsed.path in ("/admin", "/admin.html", "/api/reservations"):
+        if parsed.path in ("/admin", "/admin.html"):
+            self.serve_file("admin.html")
+            return
+        if parsed.path == "/api/reservations":
             if not admin_authorized(self.headers):
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="Restaurant admin"')
+                self.add_admin_cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if parsed.path == "/api/reservations":
-                date_value = parse_qs(parsed.query).get(
-                    "date", [datetime.date.today().isoformat()]
-                )[0]
-                try:
-                    datetime.date.fromisoformat(date_value)
-                except ValueError:
-                    self.respond_json(400, {"error": "date must use YYYY-MM-DD"})
-                    return
-                self.respond_json(200, get_admin_data(date_value))
+            date_value = parse_qs(parsed.query).get(
+                "date", [datetime.date.today().isoformat()]
+            )[0]
+            try:
+                datetime.date.fromisoformat(date_value)
+            except ValueError:
+                self.respond_json(400, {"error": "date must use YYYY-MM-DD"})
                 return
-            self.serve_file("admin.html")
+            self.respond_json(200, get_admin_data(date_value))
             return
         self.send_error(404)
 
@@ -689,6 +791,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        if urlparse(self.path).path == "/api/reservations":
+            self.add_admin_cors_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
