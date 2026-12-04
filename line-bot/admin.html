@@ -13,8 +13,7 @@
       header { display: flex; align-items: end; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
       h1 { margin: 0; font-size: clamp(26px, 5vw, 36px); letter-spacing: .02em; }
       .eyebrow { margin: 0 0 8px; color: #57816a; font-size: 13px; font-weight: 700; letter-spacing: .12em; }
-      .controls { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
-      .controls label { display: grid; gap: 4px; font-size: 13px; }
+      .controls { display: flex; gap: 10px; align-items: center; }
       input, button { min-height: 42px; border: 1px solid #d5e0d7; border-radius: 8px; padding: 8px 12px; background: #fff; color: inherit; font: inherit; }
       button { border-color: #1c7848; background: #1c7848; color: #fff; font-weight: 700; cursor: pointer; }
       button:hover { background: #145e37; }
@@ -41,13 +40,9 @@
           <h1>訂位管理</h1>
         </div>
         <form class="controls" id="filter">
-          <label for="username">管理員帳號</label>
-          <input id="username" name="username" type="text" autocomplete="username" required />
-          <label for="password">管理員密碼</label>
-          <input id="password" name="password" type="password" autocomplete="current-password" required />
           <label for="date">訂位日期</label>
           <input id="date" name="date" type="date" required />
-          <button type="submit">登入並查詢</button>
+          <button type="submit">查詢</button>
         </form>
       </header>
       <section class="stats" aria-live="polite">
@@ -65,18 +60,9 @@
       </section>
     </main>
     <script>
-      const API_BASE_URL = "https://line-message-api-ixq9.onrender.com";
       const dateInput = document.querySelector("#date");
-      const usernameInput = document.querySelector("#username");
-      const passwordInput = document.querySelector("#password");
       const rows = document.querySelector("#reservations");
       dateInput.value = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-
-      function basicAuthorization(username, password) {
-        const bytes = new TextEncoder().encode(`${username}:${password}`);
-        const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
-        return `Basic ${btoa(binary)}`;
-      }
 
       function addCell(row, value) {
         const cell = document.createElement("td");
@@ -87,16 +73,6 @@
       async function loadReservations(event) {
         if (event) event.preventDefault();
         rows.replaceChildren();
-        if (!usernameInput.value || !passwordInput.value) {
-          const promptRow = document.createElement("tr");
-          const promptCell = document.createElement("td");
-          promptCell.colSpan = 7;
-          promptCell.className = "empty";
-          promptCell.textContent = "請輸入管理員帳號與密碼後查詢。";
-          promptRow.append(promptCell);
-          rows.append(promptRow);
-          return;
-        }
         const loading = document.createElement("tr");
         const message = document.createElement("td");
         message.colSpan = 7;
@@ -105,11 +81,7 @@
         loading.append(message);
         rows.append(loading);
         try {
-          const response = await fetch(`${API_BASE_URL}/api/reservations?date=${encodeURIComponent(dateInput.value)}`, {
-            headers: {
-              Authorization: basicAuthorization(usernameInput.value, passwordInput.value),
-            },
-          });
+          const response = await fetch(`/api/reservations?date=${encodeURIComponent(dateInput.value)}`);
           if (!response.ok) throw new Error(response.status === 401 ? "登入驗證失敗，請重新整理並確認帳號密碼。" : `讀取失敗（HTTP ${response.status}）。`);
           const data = await response.json();
           document.querySelector("#total-people").textContent = data.total_people;

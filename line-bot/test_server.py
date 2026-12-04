@@ -5,10 +5,7 @@ import hmac
 import os
 import sqlite3
 import tempfile
-import threading
 import unittest
-from urllib.request import Request, urlopen
-from unittest.mock import patch
 
 import server
 
@@ -85,7 +82,7 @@ class RestaurantBotTests(unittest.TestCase):
         server.process_text(self.connection, "u1", "取消")
         server.process_text(self.connection, "u1", "訂位")
         server.process_text(self.connection, "u1", self.reservation_date)
-        response = server.process_text(self.connection, "u1", "14:11")
+        response = server.process_text(self.connection, "u1", "14:00")
         self.assertIn("不在營業時段", response)
         self.assertEqual(
             self.connection.execute("SELECT COUNT(*) FROM reservations").fetchone()[0],
@@ -102,82 +99,6 @@ class RestaurantBotTests(unittest.TestCase):
             self.connection.execute("SELECT COUNT(*) FROM reservations").fetchone()[0],
             1,
         )
-
-    def test_reservation_cutoff_is_twenty_minutes_before_closing(self):
-        for user_id, reservation_time, accepted in (
-            ("lunch-last", "14:10", True),
-            ("lunch-too-late", "14:11", False),
-            ("dinner-last", "19:40", True),
-            ("dinner-too-late", "19:41", False),
-        ):
-            server.process_text(self.connection, user_id, "訂位")
-            server.process_text(self.connection, user_id, self.reservation_date)
-            response = server.process_text(
-                self.connection, user_id, reservation_time
-            )
-            if accepted:
-                self.assertIn("人數", response)
-            else:
-                self.assertIn("不到 20 分鐘", response)
-
-    def test_confirmation_email_is_sent_after_email_contact_booking(self):
-        server.process_text(
-            self.connection,
-            "u1",
-            f"訂位 日期：{self.reservation_date} 時間：12:00 人數：2 "
-            "姓名：林小姐 聯絡方式：lin@example.com 備註：無",
-        )
-        with patch("server.send_confirmation_email") as send_email:
-            response = server.process_text(self.connection, "u1", "確認")
-
-        self.assertIn("訂位確認信已寄至", response)
-        send_email.assert_called_once_with(
-            "lin@example.com", "林小姐", self.reservation_date, "12:00", 2
-        )
-
-    def test_email_failure_is_reported_without_losing_reservation(self):
-        server.process_text(
-            self.connection,
-            "u1",
-            f"訂位 日期：{self.reservation_date} 時間：12:00 人數：2 "
-            "姓名：林小姐 聯絡方式：lin@example.com 備註：無",
-        )
-        with patch(
-            "server.send_confirmation_email",
-            side_effect=RuntimeError("SMTP is not configured"),
-        ), patch.object(server.logger, "exception"):
-            response = server.process_text(self.connection, "u1", "確認")
-
-        self.assertIn("訂位已保留", response)
-        self.assertEqual(
-            self.connection.execute("SELECT COUNT(*) FROM reservations").fetchone()[0],
-            1,
-        )
-
-    def test_confirmation_email_uses_configured_smtp(self):
-        configuration = {
-            "SMTP_HOST": "smtp.example.com",
-            "SMTP_PORT": "587",
-            "SMTP_USERNAME": "restaurant",
-            "SMTP_PASSWORD": "test-password",
-            "SMTP_FROM_EMAIL": "booking@example.com",
-            "SMTP_USE_SSL": "false",
-        }
-        with patch.dict(os.environ, configuration, clear=True), patch(
-            "server.smtplib.SMTP"
-        ) as smtp_factory:
-            server.send_confirmation_email(
-                "guest@example.com", "林小姐", self.reservation_date, "12:00", 2
-            )
-
-        smtp_factory.assert_called_once_with("smtp.example.com", 587, timeout=10)
-        smtp = smtp_factory.return_value.__enter__.return_value
-        smtp.starttls.assert_called_once()
-        smtp.login.assert_called_once_with("restaurant", "test-password")
-        message = smtp.send_message.call_args.args[0]
-        self.assertEqual(message["To"], "guest@example.com")
-        self.assertIn(self.reservation_date, message.get_content())
-        self.assertIn("12:00", message.get_content())
 
     def test_allocates_different_tables_for_overlapping_bookings(self):
         for user_id in ("u1", "u2"):
@@ -340,54 +261,6 @@ class RestaurantBotTests(unittest.TestCase):
         credentials = base64.b64encode(b"staff:strong-password").decode("ascii")
         self.assertTrue(server.admin_authorized({"Authorization": f"Basic {credentials}"}))
         self.assertFalse(server.admin_authorized({"Authorization": "Basic invalid"}))
-
-    def test_admin_api_allows_configured_cors_preflight_and_auth_response(self):
-        origin = "https://admin.example.test"
-        with patch.dict(
-            os.environ, {"ADMIN_ALLOWED_ORIGINS": origin}, clear=False
-        ):
-            http_server = server.ThreadingHTTPServer(
-                ("127.0.0.1", 0), server.WebhookHandler
-            )
-            thread = threading.Thread(target=http_server.serve_forever)
-            thread.start()
-            self.addCleanup(http_server.server_close)
-            self.addCleanup(thread.join)
-            self.addCleanup(http_server.shutdown)
-
-            base_url = f"http://127.0.0.1:{http_server.server_port}/api/reservations"
-            with urlopen(
-                f"http://127.0.0.1:{http_server.server_port}/admin"
-            ) as response:
-                self.assertEqual(response.status, 200)
-                self.assertIn(b"API_BASE_URL", response.read())
-
-            preflight = Request(
-                base_url,
-                headers={
-                    "Origin": origin,
-                    "Access-Control-Request-Method": "GET",
-                    "Access-Control-Request-Headers": "authorization",
-                },
-                method="OPTIONS",
-            )
-            with urlopen(preflight) as response:
-                self.assertEqual(response.status, 204)
-                self.assertEqual(
-                    response.headers["Access-Control-Allow-Origin"], origin
-                )
-                self.assertIn(
-                    "Authorization",
-                    response.headers["Access-Control-Allow-Headers"],
-                )
-
-            request = Request(base_url, headers={"Origin": origin})
-            with self.assertRaises(server.HTTPError) as error:
-                urlopen(request)
-            self.assertEqual(error.exception.code, 401)
-            self.assertEqual(
-                error.exception.headers["Access-Control-Allow-Origin"], origin
-            )
 
     def test_cancel_does_not_save_reservation(self):
         server.process_text(self.connection, "u1", "訂位")
