@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import server
 
@@ -20,7 +21,9 @@ class RestaurantBotTests(unittest.TestCase):
         self.addCleanup(setattr, server, "DATABASE_PATH", self.original_path)
         self.connection = server.connect_database()
         self.addCleanup(self.connection.close)
-        self.reservation_date = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        self.reservation_date = (
+            server.restaurant_datetime().date() + datetime.timedelta(days=1)
+        ).isoformat()
 
     def enter_booking_details(self):
         responses = [
@@ -33,6 +36,16 @@ class RestaurantBotTests(unittest.TestCase):
             server.process_text(self.connection, "u1", "靠窗"),
         ]
         return responses
+
+    def book_reservation(self, line_user_id="u1", contact="0912345678"):
+        response = server.process_text(
+            self.connection,
+            line_user_id,
+            f"訂位 日期：{self.reservation_date} 時間：12:00 人數：2 "
+            f"姓名：王小明 聯絡方式：{contact} 備註：無",
+        )
+        self.assertIn("確認", response)
+        return server.process_text(self.connection, line_user_id, "確認")
 
     def test_collects_details_and_keeps_table_assignment_internal(self):
         responses = self.enter_booking_details()
@@ -101,12 +114,12 @@ class RestaurantBotTests(unittest.TestCase):
         )
 
     def test_allocates_different_tables_for_overlapping_bookings(self):
-        for user_id in ("u1", "u2"):
+        for index, user_id in enumerate(("u1", "u2")):
             server.process_text(
                 self.connection,
                 user_id,
                 f"訂位 日期：{self.reservation_date} 時間：12:00 人數：2 "
-                f"姓名：{user_id} 聯絡方式：0912345678 備註：無",
+            f"姓名：{user_id} 聯絡方式：091234567{index} 備註：無",
             )
             server.process_text(self.connection, user_id, "確認")
         tables = self.connection.execute(
@@ -199,7 +212,7 @@ class RestaurantBotTests(unittest.TestCase):
             self.connection,
             "u1",
             f"訂位 日期：{self.reservation_date} 時間：12:00 人數：2 "
-            "姓名：新客 聯絡方式：0912345678 備註：無",
+            "姓名：新客 聯絡方式：0999999999 備註：無",
         )
         self.assertIn("願意登記候補", response)
         response = server.process_text(self.connection, "u1", "願意")
@@ -280,6 +293,106 @@ class RestaurantBotTests(unittest.TestCase):
         digest = hmac.new(b"test-secret", body, hashlib.sha256).digest()
         signature = base64.b64encode(digest).decode("ascii")
         self.assertTrue(server.verify_signature(body, signature))
+
+    def test_overlapping_same_phone_requires_confirmation(self):
+        self.assertIn("訂位成功", self.book_reservation())
+        response = server.process_text(
+            self.connection,
+            "u1",
+            f"訂位 日期：{self.reservation_date} 時間：12:30 人數：2 "
+            "姓名：王小明 聯絡方式：0912345678 備註：無",
+        )
+        self.assertIn("時間重疊", response)
+        self.assertIn("確認", server.process_text(self.connection, "u1", "確認"))
+        self.assertIn("訂位成功", server.process_text(self.connection, "u1", "確認"))
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM reservations").fetchone()[0],
+            2,
+        )
+
+    def test_lookup_by_phone_and_cancel_by_reservation_id_void_reminder(self):
+        previous_time = server.SIMULATED_NOW
+        server.set_simulated_time(
+            datetime.datetime.combine(
+                datetime.date.fromisoformat(self.reservation_date),
+                datetime.time(10, 59),
+            )
+        )
+        self.addCleanup(server.set_simulated_time, previous_time)
+        self.book_reservation()
+        reservation_id = self.connection.execute(
+            "SELECT id FROM reservations"
+        ).fetchone()[0]
+        lookup = server.process_text(self.connection, "u1", "查詢 0912345678")
+        self.assertIn(f"編號 {reservation_id}", lookup)
+        response = server.process_text(self.connection, "u1", f"取消 {reservation_id}")
+        self.assertIn("已取消", response)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT status FROM reminder_jobs WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()[0],
+            "cancelled",
+        )
+        server.advance_simulated_time(60)
+        result = server.process_scheduled_jobs(self.connection)
+        self.assertEqual(result["reminders"], [])
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM notification_outbox WHERE message LIKE '用餐提醒%'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_waitlist_offer_expires_and_promotes_next_candidate(self):
+        previous_time = server.SIMULATED_NOW
+        self.addCleanup(server.set_simulated_time, previous_time)
+        server.set_simulated_time(1_800_000_000)
+        self.fill_all_tables()
+        candidates = []
+        for line_user_id in ("wait-1", "wait-2"):
+            cursor = self.connection.execute(
+                """INSERT INTO reservations
+                   (line_user_id, reservation_date, reservation_time, party_size,
+                    customer_name, contact, note, assigned_tables, created_at, status)
+                   VALUES (?, ?, '12:00', 3, ?, ?, '', '', ?, 'waiting')""",
+                (line_user_id, self.reservation_date, line_user_id, line_user_id, server.now_timestamp()),
+            )
+            candidates.append(cursor.lastrowid)
+        first_table = self.connection.execute(
+            "SELECT * FROM reservations WHERE assigned_tables LIKE '4人桌-%' ORDER BY id LIMIT 1"
+        ).fetchone()
+        server.cancel_reservation(self.connection, dict(first_table))
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT status FROM reservations WHERE id = ?", (candidates[0],)
+            ).fetchone()[0],
+            "offered",
+        )
+        server.advance_simulated_time(server.OFFER_HOLD_SECONDS)
+        server.expire_waitlist_offers(self.connection)
+        statuses = self.connection.execute(
+            "SELECT status FROM reservations WHERE id IN (?, ?) ORDER BY id",
+            candidates,
+        ).fetchall()
+        self.assertEqual([row[0] for row in statuses], ["expired", "offered"])
+        with patch.object(server, "push_to_line") as push:
+            server.deliver_notifications(self.connection)
+        self.assertEqual(push.call_count, 2)
+
+    def test_simulated_clock_triggers_reminder_sixty_minutes_before(self):
+        reservation_day = datetime.date.fromisoformat(self.reservation_date)
+        server.set_simulated_time(datetime.datetime.combine(reservation_day, datetime.time(10, 59)))
+        self.addCleanup(server.set_simulated_time, None)
+        self.book_reservation()
+        self.assertEqual(server.process_due_reminders(self.connection), [])
+        server.advance_simulated_time(60)
+        processed = server.process_due_reminders(self.connection)
+        self.assertEqual(len(processed), 1)
+        reminder = self.connection.execute(
+            "SELECT message FROM notification_outbox WHERE message LIKE '用餐提醒%'"
+        ).fetchone()
+        self.assertIn("12:00", reminder[0])
 
 
 if __name__ == "__main__":
