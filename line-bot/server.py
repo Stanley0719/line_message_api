@@ -9,10 +9,13 @@ import logging
 import os
 import re
 import sqlite3
+import smtplib
+import ssl
 import time
 import threading
 from collections import defaultdict, deque
 from contextlib import contextmanager
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
@@ -34,17 +37,24 @@ LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 REMINDER_LEAD_SECONDS = 60 * 60
 OFFER_HOLD_SECONDS = 10 * 60
 SIMULATED_NOW = None
+RUNTIME_STATE_LOCK = threading.RLock()
+RUNTIME_DATABASE_PATH = None
+RESERVATIONS_BY_ID = {}
+RESERVATIONS_BY_CONTACT = defaultdict(list)
+WAITLIST_QUEUES = {}
+WAITLIST_QUEUE_BY_RESERVATION = {}
+REMINDER_HEAP = []
 TABLES = tuple(
     [f"4人桌-{number}" for number in range(1, 7)]
     + [f"2人桌-{number}" for number in range(1, 7)]
 )
 FIELD_PATTERNS = {
-    "date": r"(?:日期)\s*[：:]\s*(.*?)(?=\s*(?:時間|人數|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)\s*[：:]|$)",
-    "time": r"(?:時間)\s*[：:]\s*(.*?)(?=\s*(?:日期|人數|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)\s*[：:]|$)",
-    "party_size": r"(?:人數)\s*[：:]\s*(.*?)(?=\s*(?:日期|時間|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)\s*[：:]|$)",
-    "name": r"(?:姓名|名字|訂位人)\s*[：:]\s*(.*?)(?=\s*(?:日期|時間|人數|聯絡方式|電話|手機|備註|特殊需求)\s*[：:]|$)",
-    "contact": r"(?:聯絡方式|電話|手機)\s*[：:]\s*(.*?)(?=\s*(?:日期|時間|人數|姓名|名字|訂位人|備註|特殊需求)\s*[：:]|$)",
-    "note": r"(?:備註|特殊需求)\s*[：:]\s*(.*?)(?=\s*(?:日期|時間|人數|姓名|名字|訂位人|聯絡方式|電話|手機)\s*[：:]|$)",
+    "date": r"(?:日期)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:時間|人數|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)(?:\s*[：:]|\s+)|$)",
+    "time": r"(?:時間)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:日期|人數|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)(?:\s*[：:]|\s+)|$)",
+    "party_size": r"(?:人數)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:日期|時間|姓名|名字|訂位人|聯絡方式|電話|手機|備註|特殊需求)(?:\s*[：:]|\s+)|$)",
+    "name": r"(?:姓名|名字|訂位人)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:日期|時間|人數|聯絡方式|電話|手機|備註|特殊需求)(?:\s*[：:]|\s+)|$)",
+    "contact": r"(?:聯絡方式|電話|手機)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:日期|時間|人數|姓名|名字|訂位人|備註|特殊需求)(?:\s*[：:]|\s+)|$)",
+    "note": r"(?:備註|特殊需求)(?:\s*[：:]\s*|\s+)(.*?)(?=\s*(?:日期|時間|人數|姓名|名字|訂位人|聯絡方式|電話|手機)(?:\s*[：:]|\s+)|$)",
 }
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("line-restaurant-bot")
@@ -158,6 +168,7 @@ def initialize_database():
                     reservation["reservation_date"],
                     reservation["reservation_time"],
                 )
+        rebuild_runtime_structures(connection)
 
 
 def now_timestamp():
@@ -208,22 +219,125 @@ def advance_simulated_time(seconds):
 
 
 def build_reservation_hashes(connection):
+    global RESERVATIONS_BY_ID, RESERVATIONS_BY_CONTACT, RUNTIME_DATABASE_PATH
     by_id = {}
     by_contact = defaultdict(list)
     for row in connection.execute("SELECT * FROM reservations"):
         reservation = dict(row)
         by_id[reservation["id"]] = reservation
         by_contact[reservation["contact"]].append(reservation)
-    return by_id, by_contact
+    with RUNTIME_STATE_LOCK:
+        RESERVATIONS_BY_ID = by_id
+        RESERVATIONS_BY_CONTACT = by_contact
+        RUNTIME_DATABASE_PATH = os.path.abspath(DATABASE_PATH)
+    return RESERVATIONS_BY_ID, RESERVATIONS_BY_CONTACT
+
+
+def build_waitlist_queues(connection):
+    global WAITLIST_QUEUES, WAITLIST_QUEUE_BY_RESERVATION
+    queues = defaultdict(deque)
+    queue_by_reservation = {}
+    rows = connection.execute(
+        """SELECT id, reservation_date, reservation_time, party_size
+           FROM reservations WHERE status = 'waiting' ORDER BY id"""
+    )
+    for row in rows:
+        key = (row["reservation_date"], row["reservation_time"], waitlist_group(row["party_size"]))
+        queues[key].append(row["id"])
+        queue_by_reservation[row["id"]] = key
+    with RUNTIME_STATE_LOCK:
+        WAITLIST_QUEUES = dict(queues)
+        WAITLIST_QUEUE_BY_RESERVATION = queue_by_reservation
+
+
+def rebuild_reminder_heap(connection):
+    reminders = [
+        (row["due_at"], row["reservation_id"])
+        for row in connection.execute(
+            "SELECT due_at, reservation_id FROM reminder_jobs WHERE status = 'pending'"
+        )
+    ]
+    heapq.heapify(reminders)
+    with RUNTIME_STATE_LOCK:
+        REMINDER_HEAP.clear()
+        REMINDER_HEAP.extend(reminders)
+
+
+def rebuild_runtime_structures(connection):
+    build_reservation_hashes(connection)
+    build_waitlist_queues(connection)
+    rebuild_reminder_heap(connection)
+
+
+def reservation_code(reservation_id, prefix="R"):
+    return f"{prefix}{int(reservation_id):04d}"
+
+
+def add_reservation_to_hashes(reservation):
+    with RUNTIME_STATE_LOCK:
+        RESERVATIONS_BY_ID[reservation["id"]] = reservation
+        contact_rows = RESERVATIONS_BY_CONTACT[reservation["contact"]]
+        if not any(row["id"] == reservation["id"] for row in contact_rows):
+            contact_rows.append(reservation)
+
+
+def update_reservation_hash(reservation_id, **updates):
+    with RUNTIME_STATE_LOCK:
+        reservation = RESERVATIONS_BY_ID.get(reservation_id)
+        if reservation:
+            reservation.update(updates)
+
+
+def enqueue_waitlist_reservation(reservation_id, reservation_date, reservation_time, party_size):
+    key = (reservation_date, reservation_time, waitlist_group(party_size))
+    with RUNTIME_STATE_LOCK:
+        queue = WAITLIST_QUEUES.setdefault(key, deque())
+        if reservation_id not in queue:
+            queue.append(reservation_id)
+        WAITLIST_QUEUE_BY_RESERVATION[reservation_id] = key
+
+
+def remove_waitlist_reservation(reservation_id):
+    with RUNTIME_STATE_LOCK:
+        key = WAITLIST_QUEUE_BY_RESERVATION.pop(reservation_id, None)
+        if key is None:
+            return
+        queue = WAITLIST_QUEUES.get(key)
+        if queue:
+            try:
+                queue.remove(reservation_id)
+            except ValueError:
+                return
+            if not queue:
+                WAITLIST_QUEUES.pop(key, None)
+
+
+def waitlist_position(reservation_id):
+    with RUNTIME_STATE_LOCK:
+        key = WAITLIST_QUEUE_BY_RESERVATION.get(reservation_id)
+        queue = WAITLIST_QUEUES.get(key, ())
+        try:
+            return queue.index(reservation_id) + 1
+        except ValueError:
+            return None
 
 
 def lookup_reservation(connection, key):
-    by_id, by_contact = build_reservation_hashes(connection)
-    if str(key).isdigit():
-        reservation = by_id.get(int(key))
-        if reservation:
+    if RUNTIME_DATABASE_PATH != os.path.abspath(DATABASE_PATH):
+        rebuild_runtime_structures(connection)
+    normalized_key = str(key).strip()
+    id_match = re.fullmatch(r"(?:[RW])?(\d+)", normalized_key, flags=re.IGNORECASE)
+    if id_match:
+        reservation = RESERVATIONS_BY_ID.get(int(id_match.group(1)))
+        if reservation is not None:
             return [reservation]
-    return by_contact.get(str(key).strip(), [])
+    return list(RESERVATIONS_BY_CONTACT.get(normalized_key, ()))
+
+
+def ensure_runtime_structures(connection):
+    if RUNTIME_DATABASE_PATH != os.path.abspath(DATABASE_PATH):
+        rebuild_runtime_structures(connection)
+    return RESERVATIONS_BY_ID, RESERVATIONS_BY_CONTACT
 
 
 def enqueue_notification(connection, line_user_id, message):
@@ -276,36 +390,36 @@ def schedule_reminder(connection, reservation_id, reservation_date, reservation_
         "INSERT OR REPLACE INTO reminder_jobs (reservation_id, due_at, status) VALUES (?, ?, 'pending')",
         (reservation_id, due_at),
     )
+    with RUNTIME_STATE_LOCK:
+        heapq.heappush(REMINDER_HEAP, (due_at, reservation_id))
 
 
 def process_due_reminders(connection, current_time=None):
     current_time = now_timestamp() if current_time is None else current_time
-    heap = [
-        (row["due_at"], row["reservation_id"])
-        for row in connection.execute(
-            "SELECT due_at, reservation_id FROM reminder_jobs WHERE status = 'pending'"
-        )
-    ]
-    heapq.heapify(heap)
     processed = []
-    while heap and heap[0][0] <= current_time:
-        _, reservation_id = heapq.heappop(heap)
+    while True:
+        with RUNTIME_STATE_LOCK:
+            if not REMINDER_HEAP or REMINDER_HEAP[0][0] > current_time:
+                break
+            due_at, reservation_id = heapq.heappop(REMINDER_HEAP)
         row = connection.execute(
             """SELECT r.* FROM reservations r JOIN reminder_jobs j ON j.reservation_id = r.id
-               WHERE r.id = ? AND r.status = 'confirmed' AND j.status = 'pending'""",
-            (reservation_id,),
+               WHERE r.id = ? AND r.status = 'confirmed' AND j.status = 'pending'
+                 AND j.due_at = ?""",
+            (reservation_id, due_at),
         ).fetchone()
+        if not row:
+            continue
         connection.execute(
             "UPDATE reminder_jobs SET status = 'processed' WHERE reservation_id = ? AND status = 'pending'",
             (reservation_id,),
         )
-        if row:
-            enqueue_notification(
-                connection,
-                row["line_user_id"],
-                f"用餐提醒：您於 {row['reservation_date']} {row['reservation_time']} 有 {row['party_size']} 人訂位。",
-            )
-            processed.append(reservation_id)
+        enqueue_notification(
+            connection,
+            row["line_user_id"],
+            f"用餐提醒：您於 {row['reservation_date']} {row['reservation_time']} 有 {row['party_size']} 人訂位。",
+        )
+        processed.append(reservation_id)
     return processed
 
 
@@ -313,55 +427,123 @@ def waitlist_group(party_size):
     return 2 if int(party_size) <= 2 else 4
 
 
-def promote_waitlist(connection):
+def promote_waitlist(connection, released_slots=None):
     promoted = []
-    for group_size in (2, 4):
-        candidates = connection.execute(
-            """SELECT * FROM reservations WHERE status = 'waiting' AND
-               CASE WHEN party_size <= 2 THEN 2 ELSE 4 END = ? ORDER BY id""",
-            (group_size,),
-        ).fetchall()
-        for candidate in candidates:
-            free_tables, _ = available_tables(
-                connection, candidate["reservation_date"], candidate["reservation_time"]
-            )
-            assigned = choose_tables(free_tables or [], candidate["party_size"])
-            if not assigned:
+    with RUNTIME_STATE_LOCK:
+        queue_keys = list(WAITLIST_QUEUES)
+    if released_slots is not None:
+        eligible_keys = set()
+        for reservation_date, reservation_time, released_groups in released_slots:
+            if not released_groups:
                 continue
+            released_start, released_end = reservation_interval(
+                reservation_date, reservation_time
+            )
+            for key in queue_keys:
+                queue_date, queue_time, group_size = key
+                if queue_date != reservation_date or group_size not in released_groups:
+                    continue
+                queue_start, queue_end = reservation_interval(queue_date, queue_time)
+                if queue_start < released_end and queue_end > released_start:
+                    eligible_keys.add(key)
+        queue_keys = list(eligible_keys)
+    queue_keys.sort()
+    for queue_key in queue_keys:
+        reservation_date, reservation_time, group_size = queue_key
+        queue = WAITLIST_QUEUES.get(queue_key)
+        while queue:
+            reservation_id = queue[0]
+            candidate = RESERVATIONS_BY_ID.get(reservation_id)
+            if not candidate or candidate["status"] != "waiting":
+                remove_waitlist_reservation(reservation_id)
+                queue = WAITLIST_QUEUES.get(queue_key)
+                continue
+
+            free_tables, _ = available_tables(
+                connection, reservation_date, reservation_time
+            )
+            table_prefix = f"{group_size}人桌-"
+            eligible_tables = [
+                table for table in (free_tables or ())
+                if table.startswith(table_prefix)
+            ]
+            assigned = choose_tables(eligible_tables, candidate["party_size"])
+            if not assigned:
+                break
+
+            remove_waitlist_reservation(reservation_id)
             expires_at = now_timestamp() + OFFER_HOLD_SECONDS
             connection.execute(
                 """UPDATE reservations SET status = 'offered', assigned_tables = ?,
                    offer_expires_at = ? WHERE id = ? AND status = 'waiting'""",
-                (",".join(assigned), expires_at, candidate["id"]),
+                (",".join(assigned), expires_at, reservation_id),
+            )
+            update_reservation_hash(
+                reservation_id,
+                status="offered",
+                assigned_tables=",".join(assigned),
+                offer_expires_at=expires_at,
             )
             enqueue_notification(
                 connection,
                 candidate["line_user_id"],
-                f"候補遞補成功！{candidate['reservation_date']} {candidate['reservation_time']}，"
-                f"{candidate['party_size']} 人已為您保留 10 分鐘。請回覆「確認」接受，逾時將讓給下一位。",
+                f"候補遞補成功！{reservation_date} {reservation_time}，"
+                f"{candidate['party_size']} 人已為您保留 10 分鐘。"
+                "請回覆「確認」接受，逾時將讓給下一位。",
             )
-            promoted.append(candidate["id"])
-            break
+            promoted.append(reservation_id)
+            queue = WAITLIST_QUEUES.get(queue_key)
     return promoted
 
 
 def expire_waitlist_offers(connection, current_time=None):
     current_time = now_timestamp() if current_time is None else current_time
     expired = connection.execute(
-        "SELECT id FROM reservations WHERE status = 'offered' AND offer_expires_at <= ?",
+        """SELECT id, line_user_id, reservation_date, reservation_time, assigned_tables
+           FROM reservations WHERE status = 'offered' AND offer_expires_at <= ?""",
         (current_time,),
     ).fetchall()
+    released_slots = []
     if expired:
         connection.executemany(
             """UPDATE reservations SET status = 'expired', assigned_tables = '',
                offer_expires_at = NULL WHERE id = ?""",
             [(row["id"],) for row in expired],
         )
-        promote_waitlist(connection)
+        for row in expired:
+            tables = row["assigned_tables"].split(",") if row["assigned_tables"] else []
+            released_groups = {
+                2 if table.startswith("2人桌-") else 4
+                for table in tables
+            }
+            update_reservation_hash(
+                row["id"],
+                status="expired",
+                assigned_tables="",
+                offer_expires_at=None,
+            )
+            enqueue_notification(
+                connection,
+                row["line_user_id"],
+                "候補保留已逾時，系統已將機會讓給下一位。",
+            )
+            released_slots.append(
+                (row["reservation_date"], row["reservation_time"], released_groups)
+            )
+        promote_waitlist(connection, released_slots)
     return [row["id"] for row in expired]
 
 
 def cancel_reservation(connection, reservation):
+    released_tables = (
+        reservation.get("assigned_tables", "").split(",")
+        if reservation.get("assigned_tables")
+        else []
+    )
+    released_groups = {
+        2 if table.startswith("2人桌-") else 4
+        for table in released_tables
+    }
     connection.execute(
         "UPDATE reservations SET status = 'cancelled', assigned_tables = '', offer_expires_at = NULL WHERE id = ?",
         (reservation["id"],),
@@ -370,7 +552,23 @@ def cancel_reservation(connection, reservation):
         "UPDATE reminder_jobs SET status = 'cancelled' WHERE reservation_id = ?",
         (reservation["id"],),
     )
-    promoted = promote_waitlist(connection)
+    remove_waitlist_reservation(reservation["id"])
+    update_reservation_hash(
+        reservation["id"],
+        status="cancelled",
+        assigned_tables="",
+        offer_expires_at=None,
+    )
+    promoted = promote_waitlist(
+        connection,
+        [
+            (
+                reservation["reservation_date"],
+                reservation["reservation_time"],
+                released_groups,
+            )
+        ],
+    )
     return promoted
 
 
@@ -396,8 +594,53 @@ def parse_labeled_fields(text):
     for field, pattern in FIELD_PATTERNS.items():
         match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
         if match:
-            fields[field] = match.group(1).strip(" \t，,。；;")
+            value = match.group(1).strip(" \t，,。；;、")
+            if field == "party_size":
+                party_size = re.fullmatch(r"(\d+)\s*(?:人|位)?", value)
+                if party_size:
+                    value = party_size.group(1)
+            elif field == "date":
+                value = normalize_reservation_date(value)
+            fields[field] = value
+
+    if "date" not in fields:
+        date_match = re.search(
+            r"(?<![\d/])(\d{1,2})/(\d{1,2})(?!\d)", text
+        )
+        if date_match:
+            fields["date"] = normalize_reservation_date(
+                f"{date_match.group(1)}/{date_match.group(2)}"
+            )
+    if "time" not in fields:
+        time_match = re.search(
+            r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)", text
+        )
+        if time_match:
+            fields["time"] = time_match.group(0)
+    if "party_size" not in fields:
+        party_match = re.search(r"(?<!\d)(\d+)\s*(?:人|位)", text)
+        if party_match:
+            fields["party_size"] = party_match.group(1)
     return fields
+
+
+def normalize_reservation_date(value):
+    value = value.strip()
+    full_date = re.fullmatch(
+        r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", value
+    )
+    if full_date:
+        year, month, day = map(int, full_date.groups())
+    else:
+        short_date = re.fullmatch(r"(\d{1,2})/(\d{1,2})", value)
+        if not short_date:
+            return value
+        year = restaurant_datetime().year
+        month, day = map(int, short_date.groups())
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return value
 
 
 def get_conversation(connection, line_user_id):
@@ -474,7 +717,53 @@ def validate_field(field, value):
         return "請提供訂位人姓名。"
     elif field == "contact" and not value:
         return "請提供電話或其他聯絡方式。"
+    elif field == "contact" and "@" in value and not is_email_address(value):
+        return "Email 格式不正確，請重新輸入；若使用電話則不需包含 @。"
     return ""
+
+
+def is_email_address(value):
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+
+
+def send_confirmation_email(
+    email_address, customer_name, reservation_date, reservation_time, party_size
+):
+    smtp_host = os.environ.get("SMTP_HOST", "")
+    sender = os.environ.get("SMTP_FROM_EMAIL", "")
+    if not smtp_host or not sender:
+        raise RuntimeError("SMTP_HOST and SMTP_FROM_EMAIL must be configured")
+
+    username = os.environ.get("SMTP_USERNAME", "")
+    password = os.environ.get("SMTP_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise RuntimeError(
+            "SMTP_USERNAME and SMTP_PASSWORD must be configured together"
+        )
+
+    message = EmailMessage()
+    message["Subject"] = "餐廳訂位確認"
+    message["From"] = sender
+    message["To"] = email_address
+    message.set_content(
+        f"{customer_name} 您好：\n\n"
+        f"您的訂位已確認：{reservation_date} {reservation_time}，"
+        f"{party_size} 人。\n期待您的光臨！"
+    )
+
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    use_ssl = os.environ.get("SMTP_USE_SSL", "").lower() in ("1", "true", "yes")
+    smtp_factory = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    options = {"timeout": 10}
+    if use_ssl:
+        options["context"] = ssl.create_default_context()
+
+    with smtp_factory(smtp_host, port, **options) as smtp:
+        if not use_ssl:
+            smtp.starttls(context=ssl.create_default_context())
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
 
 
 def next_prompt(conversation):
@@ -484,11 +773,15 @@ def next_prompt(conversation):
         field = missing[0]
         conversation["stage"] = field
         prompts = {
-            "date": "請提供訂位日期（YYYY-MM-DD，例如 2026-12-08）。",
+            "date": (
+                "請提供訂位日期（YYYY-MM-DD，例如 2026-12-08）。"
+                "也可以一次傳完整資料，例如：日期 2026-12-08 時間 12:30 "
+                "人數 2 位 姓名 王小明 電話 0912345678 特殊需求 無。"
+            ),
             "time": "請提供訂位時間（24 小時制 HH:MM，例如 12:30）。營業時間為 11:30–14:30、17:00–20:00。",
             "party_size": "請問用餐人數？（1–24 人）",
             "name": "請提供訂位人姓名。",
-            "contact": "請提供聯絡電話或其他聯絡方式。",
+            "contact": "請提供聯絡電話或 Email（提供 Email 才能收到訂位確認信）。",
             "note": "有特殊需求或備註嗎？若沒有請回覆「無」。",
         }
         return prompts[field]
@@ -530,7 +823,16 @@ def opening_window(start, end):
         (datetime.time(11, 30), datetime.time(14, 30)),
         (datetime.time(17, 0), datetime.time(20, 0)),
     )
-    return any(start.time() >= opening and end.time() <= closing for opening, closing in windows)
+    return any(
+        start.time() >= opening
+        and end.time() <= closing
+        and start.time()
+        <= (
+            datetime.datetime.combine(start.date(), closing)
+            - datetime.timedelta(minutes=20)
+        ).time()
+        for opening, closing in windows
+    )
 
 
 def available_tables(connection, reservation_date, reservation_time):
@@ -561,8 +863,18 @@ def available_tables(connection, reservation_date, reservation_time):
 
 def choose_tables(free_tables, party_size):
     candidates = []
-    for count in range(1, len(free_tables) + 1):
-        for selection in itertools.combinations(free_tables, count):
+    if party_size <= 2:
+        eligible_tables = [
+            table for table in free_tables if table.startswith("2人桌-")
+        ]
+    elif party_size <= 4:
+        eligible_tables = [
+            table for table in free_tables if table.startswith("4人桌-")
+        ]
+    else:
+        eligible_tables = list(free_tables)
+    for count in range(1, len(eligible_tables) + 1):
+        for selection in itertools.combinations(eligible_tables, count):
             seats = sum(4 if table.startswith("4人桌") else 2 for table in selection)
             if seats >= party_size:
                 candidates.append((count, seats - party_size, selection))
@@ -584,7 +896,7 @@ def create_reservation(connection, line_user_id, conversation):
         conversation["stage"] = "time"
         save_conversation(connection, conversation)
         return (
-            "這個時間不在營業時段內，或 90 分鐘用餐時間會超過打烊時間。"
+            "這個時間不在營業時段，或無法保留 90 分鐘用餐時間並距打烊至少 20 分鐘。"
             "請直接輸入其他時間；可選 11:30–13:00 或 17:00–18:30。"
         )
 
@@ -630,28 +942,63 @@ def create_reservation(connection, line_user_id, conversation):
         ),
     )
     reservation_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+    stored_reservation = dict(
+        connection.execute(
+            "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
+        ).fetchone()
+    )
+    add_reservation_to_hashes(stored_reservation)
     if status == "confirmed":
         schedule_reminder(
             connection, reservation_id, reservation_date, reservation_time
         )
+    else:
+        enqueue_waitlist_reservation(
+            reservation_id,
+            reservation_date,
+            reservation_time,
+            party_size=int(conversation["draft_party_size"]),
+        )
     party_size = int(conversation["draft_party_size"])
+    customer_name = conversation["draft_name"]
+    customer_contact = conversation["draft_contact"]
     reset_draft(conversation)
     save_conversation(connection, conversation)
     if status == "waiting":
+        position = waitlist_position(reservation_id)
         return (
             f"已登記候補：{reservation_date} {reservation_time}，{party_size} 人。"
+            f"候補編號 {reservation_code(reservation_id, 'W')}，目前第 {position} 位。"
             f"目前預估等候約 {wait_minutes} 分鐘；餐廳會以您提供的聯絡方式與您確認。"
         )
-    return (
-        f"訂位成功！{reservation_date} {reservation_time}，{party_size} 人。"
+    response = (
+        f"訂位成功！編號 {reservation_code(reservation_id)}，"
+        f"{reservation_date} {reservation_time}，{party_size} 人。"
     )
+    if is_email_address(customer_contact):
+        try:
+            send_confirmation_email(
+                customer_contact,
+                customer_name,
+                reservation_date,
+                reservation_time,
+                party_size,
+            )
+        except (OSError, RuntimeError, ValueError, smtplib.SMTPException):
+            logger.exception("Could not send reservation confirmation email")
+            response += " Email 確認信寄送失敗，但訂位已保留，請聯絡餐廳確認。"
+        else:
+            response += " 訂位確認信已寄至您提供的 Email。"
+    return response
 
 
 def process_text(connection, line_user_id, text):
     message = text.strip()
     conversation = get_conversation(connection, line_user_id)
 
-    cancel_match = re.fullmatch(r"取消(?:編號|訂位編號)?\s*#?(\d+)", message)
+    cancel_match = re.fullmatch(
+        r"取消(?:編號|訂位編號)?\s*#?([RW]?\d+)", message, flags=re.IGNORECASE
+    )
     if cancel_match:
         matches = lookup_reservation(connection, cancel_match.group(1))
         reservation = next(
@@ -664,8 +1011,15 @@ def process_text(connection, line_user_id, text):
         )
         if not reservation:
             return "找不到可取消的訂位，請確認訂位編號。"
+        code = reservation_code(
+            reservation["id"],
+            "W" if reservation["status"] in ("waiting", "offered") else "R",
+        )
         cancel_reservation(connection, reservation)
-        return f"訂位編號 {reservation['id']} 已取消；如有候補，系統已通知下一位。"
+        return (
+            f"訂位編號 {code} 已取消；"
+            "如有候補，系統已通知下一位。"
+        )
 
     lookup_match = re.fullmatch(r"(?:查詢|查訂位|訂位查詢)\s*#?([\w+\-]+)", message)
     if lookup_match:
@@ -673,11 +1027,23 @@ def process_text(connection, line_user_id, text):
         matches = [row for row in matches if row["line_user_id"] == line_user_id]
         if not matches:
             return "查無符合的訂位。可使用「查詢 訂位編號」或「查詢 電話」。"
-        return "查詢結果：\n" + "\n".join(
-            f"編號 {row['id']}｜{row['reservation_date']} {row['reservation_time']}｜"
-            f"{row['party_size']} 人｜{row['customer_name']}｜{row['status']}"
-            for row in matches
-        )
+        results = []
+        for row in matches:
+            if row["status"] == "waiting":
+                code = reservation_code(row["id"], "W")
+                position = waitlist_position(row["id"])
+                status = f"候補第 {position} 位" if position else "候補資料待更新"
+            elif row["status"] == "offered":
+                code = reservation_code(row["id"], "W")
+                status = "候補保留中，請回覆「確認」或「放棄」"
+            else:
+                code = reservation_code(row["id"])
+                status = row["status"]
+            results.append(
+                f"編號 {code}｜{row['reservation_date']} {row['reservation_time']}｜"
+                f"{row['party_size']} 人｜{row['customer_name']}｜{status}"
+            )
+        return "查詢結果：\n" + "\n".join(results)
 
     if message in ("確認", "接受"):
         offered = connection.execute(
@@ -692,10 +1058,71 @@ def process_text(connection, line_user_id, text):
                 "UPDATE reservations SET status = 'confirmed', offer_expires_at = NULL WHERE id = ?",
                 (offered["id"],),
             )
+            update_reservation_hash(
+                offered["id"], status="confirmed", offer_expires_at=None
+            )
             schedule_reminder(
                 connection, offered["id"], offered["reservation_date"], offered["reservation_time"]
             )
-            return f"已確認遞補成功！訂位編號 {offered['id']}，{offered['reservation_date']} {offered['reservation_time']}。"
+            response = (
+                f"已確認遞補成功！訂位編號 {reservation_code(offered['id'])}，"
+                f"{offered['reservation_date']} {offered['reservation_time']}。"
+            )
+            if is_email_address(offered["contact"]):
+                try:
+                    send_confirmation_email(
+                        offered["contact"],
+                        offered["customer_name"],
+                        offered["reservation_date"],
+                        offered["reservation_time"],
+                        offered["party_size"],
+                    )
+                except (OSError, RuntimeError, ValueError, smtplib.SMTPException):
+                    logger.exception("Could not send waitlist confirmation email")
+                    response += " Email 確認信寄送失敗，請聯絡餐廳確認。"
+                else:
+                    response += " 訂位確認信已寄至您提供的 Email。"
+            return response
+
+    if message in ("放棄", "放棄候補"):
+        offered = connection.execute(
+            """SELECT * FROM reservations WHERE line_user_id = ?
+               AND status = 'offered' ORDER BY id LIMIT 1""",
+            (line_user_id,),
+        ).fetchone()
+        if offered:
+            released_tables = offered["assigned_tables"].split(",")
+            released_groups = {
+                2 if table.startswith("2人桌-") else 4
+                for table in released_tables
+            }
+            connection.execute(
+                """UPDATE reservations SET status = 'expired', assigned_tables = '',
+                   offer_expires_at = NULL WHERE id = ?""",
+                (offered["id"],),
+            )
+            update_reservation_hash(
+                offered["id"],
+                status="expired",
+                assigned_tables="",
+                offer_expires_at=None,
+            )
+            enqueue_notification(
+                connection,
+                line_user_id,
+                "已取消候補保留，系統將通知下一位候補。",
+            )
+            promote_waitlist(
+                connection,
+                [
+                    (
+                        offered["reservation_date"],
+                        offered["reservation_time"],
+                        released_groups,
+                    )
+                ],
+            )
+            return "已放棄這次候補保留，系統會通知下一位候補。"
 
     if message in ("取消", "取消訂位"):
         reset_draft(conversation)
@@ -706,6 +1133,11 @@ def process_text(connection, line_user_id, text):
         if message in ("確認", "是", "繼續"):
             conversation["draft_duplicate_accepted"] = 1
             conversation["stage"] = ""
+            if all(
+                conversation[f"draft_{field}"]
+                for field in ("date", "time", "party_size", "name", "contact", "note")
+            ):
+                return create_reservation(connection, line_user_id, conversation)
             response = next_prompt(conversation)
             save_conversation(connection, conversation)
             return response
@@ -732,10 +1164,11 @@ def process_text(connection, line_user_id, text):
         if not rows:
             return "目前沒有您的訂位紀錄。傳送「訂位」即可開始預約。"
         return "您的訂位：\n" + "\n".join(
-            f"編號 {row['id']}｜{row['reservation_date']} {row['reservation_time']}｜"
+            f"編號 {reservation_code(row['id'], 'W' if row['status'] in ('waiting', 'offered') else 'R')}｜"
+            f"{row['reservation_date']} {row['reservation_time']}｜"
             f"{row['party_size']} 人｜{row['customer_name']}｜"
             + (
-                f"候補（預估等候 {row['estimated_wait_minutes']} 分鐘）"
+                f"候補第 {waitlist_position(row['id'])} 位（預估等候 {row['estimated_wait_minutes']} 分鐘）"
                 if row["status"] == "waiting"
                 else "候補待確認"
                 if row["status"] == "offered"
@@ -809,7 +1242,7 @@ def process_text(connection, line_user_id, text):
             conversation["stage"] = "time"
             save_conversation(connection, conversation)
             return (
-                "這個時間不在營業時段內，或 90 分鐘用餐時間會超過打烊時間。"
+                "這個時間不在營業時段，或無法保留 90 分鐘用餐時間並距打烊至少 20 分鐘。"
                 "請重新輸入時間；可選 11:30–13:00 或 17:00–18:30。"
             )
 
@@ -828,7 +1261,7 @@ def process_text(connection, line_user_id, text):
             conversation["draft_time"] = ""
             conversation["stage"] = "time"
             save_conversation(connection, conversation)
-            return "這個時間不在營業時段內，請重新輸入營業時間內的時間。"
+            return "這個時間不在營業時段，或無法保留 90 分鐘用餐時間並距打烊至少 20 分鐘，請重新輸入。"
         if (
             conversation["draft_contact"]
             and not conversation["draft_duplicate_accepted"]
@@ -836,7 +1269,7 @@ def process_text(connection, line_user_id, text):
             new_start, new_end = reservation_interval(
                 conversation["draft_date"], conversation["draft_time"]
             )
-            contacts = build_reservation_hashes(connection)[1]
+            _, contacts = ensure_runtime_structures(connection)
             for existing in contacts.get(conversation["draft_contact"], []):
                 if (
                     existing["reservation_date"] != conversation["draft_date"]
@@ -850,7 +1283,8 @@ def process_text(connection, line_user_id, text):
                     conversation["stage"] = "duplicate"
                     save_conversation(connection, conversation)
                     return (
-                        f"您已有訂位編號 {existing['id']}，同一天時間重疊。"
+                        f"您已有訂位編號 {reservation_code(existing['id'])}，"
+                        "同一天時間重疊。"
                         "仍要建立另一筆訂位嗎？回覆「確認」繼續，或「否」放棄。"
                     )
         if not choose_tables(free_tables, int(conversation["draft_party_size"])):
@@ -928,14 +1362,64 @@ def get_admin_data(reservation_date):
         rows = connection.execute(
             """SELECT id, reservation_date, reservation_time, party_size,
                       customer_name, contact, note, assigned_tables, status,
-                      estimated_wait_minutes
+                      estimated_wait_minutes, offer_expires_at
                FROM reservations WHERE reservation_date = ?
                ORDER BY reservation_time, id""",
             (reservation_date,),
         ).fetchall()
+        notification_rows = connection.execute(
+            """SELECT message, created_at, sent_at FROM notification_outbox
+               ORDER BY id DESC LIMIT 100"""
+        ).fetchall()
+        reservation_times = {
+            "11:30", "12:00", "13:00", "17:00", "18:00", "18:30"
+        }
+        reservation_times.update(row["reservation_time"] for row in rows)
+        table_usage = []
+        for reservation_time in sorted(reservation_times):
+            free_tables, _ = available_tables(
+                connection, reservation_date, reservation_time
+            )
+            if free_tables is None:
+                continue
+            table_usage.append(
+                {
+                    "time": reservation_time,
+                    "two_person_tables_used": 6
+                    - sum(table.startswith("2人桌-") for table in free_tables),
+                    "two_person_tables_total": 6,
+                    "four_person_tables_used": 6
+                    - sum(table.startswith("4人桌-") for table in free_tables),
+                    "four_person_tables_total": 6,
+                }
+            )
     reservations = [dict(row) for row in rows]
+    waitlists = []
+    with RUNTIME_STATE_LOCK:
+        queue_items = sorted(
+            (key, tuple(queue))
+            for key, queue in WAITLIST_QUEUES.items()
+            if key[0] == reservation_date
+        )
+    for (_, queue_time, group_size), reservation_ids in queue_items:
+        for position, reservation_id in enumerate(reservation_ids, start=1):
+            candidate = RESERVATIONS_BY_ID.get(reservation_id)
+            if candidate and candidate["status"] == "waiting":
+                waitlists.append(
+                    {
+                        "code": reservation_code(reservation_id, "W"),
+                        "time": queue_time,
+                        "table_size": group_size,
+                        "position": position,
+                        "customer_name": candidate["customer_name"],
+                        "party_size": candidate["party_size"],
+                    }
+                )
+    current_time = restaurant_datetime()
     return {
         "date": reservation_date,
+        "simulated_time": current_time.isoformat(timespec="minutes"),
+        "simulation_enabled": SIMULATED_NOW is not None,
         "total_people": sum(
             row["party_size"] for row in reservations if row["status"] == "confirmed"
         ),
@@ -948,11 +1432,53 @@ def get_admin_data(reservation_date):
         "waiting_count": sum(
             1 for row in reservations if row["status"] == "waiting"
         ),
+        "offered_count": sum(
+            1 for row in reservations if row["status"] == "offered"
+        ),
         "reservations": reservations,
+        "waitlists": waitlists,
+        "table_usage": table_usage,
+        "notifications": [dict(row) for row in notification_rows],
     }
 
 
+def admin_origin_allowed(origin):
+    allowed_origins = {
+        value.strip().rstrip("/")
+        for value in os.environ.get("ADMIN_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    }
+    return origin.rstrip("/") in allowed_origins if origin else False
+
+
 class WebhookHandler(BaseHTTPRequestHandler):
+    def add_admin_cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        if not admin_origin_allowed(origin):
+            return False
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        return True
+
+    def do_OPTIONS(self):
+        if urlparse(self.path).path not in (
+            "/api/reservations",
+            "/api/simulated-time",
+        ):
+            self.send_error(404)
+            return
+        origin = self.headers.get("Origin", "")
+        if not admin_origin_allowed(origin):
+            self.send_error(403)
+            return
+        self.send_response(204)
+        self.add_admin_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/health":
@@ -961,16 +1487,34 @@ class WebhookHandler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             self.serve_file("index.html")
             return
-        if parsed.path in ("/admin", "/admin.html", "/api/reservations"):
+        if parsed.path in (
+            "/admin",
+            "/admin.html",
+            "/api/reservations",
+            "/api/simulated-time",
+        ):
             if not admin_authorized(self.headers):
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Basic realm="Restaurant admin"')
+                if parsed.path.startswith("/api/"):
+                    self.add_admin_cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if parsed.path == "/api/simulated-time":
+                self.respond_json(
+                    200,
+                    {
+                        "simulated_time": restaurant_datetime().isoformat(
+                            timespec="minutes"
+                        ),
+                        "simulation_enabled": SIMULATED_NOW is not None,
+                    },
+                )
+                return
             if parsed.path == "/api/reservations":
                 date_value = parse_qs(parsed.query).get(
-                    "date", [datetime.date.today().isoformat()]
+                    "date", [restaurant_datetime().date().isoformat()]
                 )[0]
                 try:
                     datetime.date.fromisoformat(date_value)
@@ -984,6 +1528,47 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if self.path == "/api/simulated-time":
+            if not admin_authorized(self.headers):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Restaurant admin"')
+                self.add_admin_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_error(400)
+                return
+            if length <= 0 or length > MAX_REQUEST_BYTES:
+                self.send_error(413 if length > MAX_REQUEST_BYTES else 400)
+                return
+            try:
+                payload = json.loads(self.rfile.read(length))
+                simulated_time = payload.get("datetime")
+                if simulated_time is not None:
+                    datetime.datetime.fromisoformat(simulated_time)
+            except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+                self.respond_json(
+                    400,
+                    {"error": "datetime must be an ISO datetime or null"},
+                )
+                return
+            set_simulated_time(simulated_time)
+            with database_session() as connection:
+                process_scheduled_jobs(connection)
+            self.respond_json(
+                200,
+                {
+                    "simulated_time": restaurant_datetime().isoformat(
+                        timespec="minutes"
+                    ),
+                    "simulation_enabled": SIMULATED_NOW is not None,
+                },
+            )
+            return
+
         if self.path != "/callback":
             self.send_error(404)
             return
@@ -1061,6 +1646,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        if urlparse(self.path).path in (
+            "/api/reservations",
+            "/api/simulated-time",
+        ):
+            self.add_admin_cors_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
