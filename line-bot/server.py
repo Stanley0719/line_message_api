@@ -92,7 +92,9 @@ def initialize_database():
                 assigned_tables TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'confirmed',
-                estimated_wait_minutes INTEGER NOT NULL DEFAULT 0
+                estimated_wait_minutes INTEGER NOT NULL DEFAULT 0,
+                reservation_number INTEGER,
+                waitlist_number INTEGER
             )"""
         )
         connection.execute(
@@ -114,6 +116,8 @@ def initialize_database():
                 ("status", "TEXT NOT NULL DEFAULT 'confirmed'"),
                 ("estimated_wait_minutes", "INTEGER NOT NULL DEFAULT 0"),
                 ("offer_expires_at", "INTEGER"),
+                ("reservation_number", "INTEGER"),
+                ("waitlist_number", "INTEGER"),
             ),
             "reservation_conversations": (
                 ("draft_waitlist_accepted", "INTEGER NOT NULL DEFAULT 0"),
@@ -130,6 +134,56 @@ def initialize_database():
                     connection.execute(
                         f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
                     )
+        connection.execute(
+            """UPDATE reservations SET estimated_wait_minutes = 0
+               WHERE status IN ('waiting', 'offered')"""
+        )
+        connection.execute(
+            """UPDATE reservation_conversations
+               SET draft_estimated_wait_minutes = 0"""
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS reservation_code_sequences (
+                code_type TEXT PRIMARY KEY,
+                next_number INTEGER NOT NULL
+            )"""
+        )
+        code_rows = connection.execute(
+            """SELECT id, status, reservation_number, waitlist_number
+               FROM reservations ORDER BY id"""
+        ).fetchall()
+        next_numbers = {"reservation": 1, "waitlist": 1}
+        for row in code_rows:
+            reservation_number = row["reservation_number"]
+            waitlist_number = row["waitlist_number"]
+            if reservation_number is None and waitlist_number is None:
+                is_waitlist = row["status"] in ("waiting", "offered", "expired")
+                column = "waitlist_number" if is_waitlist else "reservation_number"
+                number = next_numbers["waitlist" if is_waitlist else "reservation"]
+                connection.execute(
+                    f"UPDATE reservations SET {column} = ? WHERE id = ?",
+                    (number, row["id"]),
+                )
+                if is_waitlist:
+                    waitlist_number = number
+                else:
+                    reservation_number = number
+            if reservation_number is not None:
+                next_numbers["reservation"] = max(
+                    next_numbers["reservation"], reservation_number + 1
+                )
+            if waitlist_number is not None:
+                next_numbers["waitlist"] = max(
+                    next_numbers["waitlist"], waitlist_number + 1
+                )
+        for code_type, next_number in next_numbers.items():
+            connection.execute(
+                """INSERT INTO reservation_code_sequences (code_type, next_number)
+                   VALUES (?, ?)
+                   ON CONFLICT(code_type) DO UPDATE SET
+                   next_number = MAX(next_number, excluded.next_number)""",
+                (code_type, next_number),
+            )
         connection.execute(
             "CREATE TABLE IF NOT EXISTS processed_events (event_id TEXT PRIMARY KEY)"
         )
@@ -152,6 +206,12 @@ def initialize_database():
         )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_reservations_contact ON reservations(contact)")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_reservations_status_date ON reservations(status, reservation_date)")
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_reservation_number ON reservations(reservation_number) WHERE reservation_number IS NOT NULL"
+        )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reservations_waitlist_number ON reservations(waitlist_number) WHERE waitlist_number IS NOT NULL"
+        )
         connection.execute("CREATE INDEX IF NOT EXISTS idx_reminder_jobs_due ON reminder_jobs(status, due_at)")
         future_reservations = connection.execute(
             """SELECT id, reservation_date, reservation_time FROM reservations
@@ -269,8 +329,36 @@ def rebuild_runtime_structures(connection):
     rebuild_reminder_heap(connection)
 
 
-def reservation_code(reservation_id, prefix="R"):
-    return f"{prefix}{int(reservation_id):04d}"
+def reservation_code(number, prefix="R"):
+    return f"{prefix}{int(number):04d}"
+
+
+def reservation_code_for(reservation):
+    if reservation["status"] in ("waiting", "offered", "expired") or (
+        reservation["reservation_number"] is None
+        and reservation["waitlist_number"] is not None
+    ):
+        return reservation_code(
+            reservation["waitlist_number"] or reservation["id"], "W"
+        )
+    return reservation_code(
+        reservation["reservation_number"] or reservation["id"], "R"
+    )
+
+
+def allocate_code_number(connection, code_type):
+    connection.execute(
+        """UPDATE reservation_code_sequences
+           SET next_number = next_number + 1 WHERE code_type = ?""",
+        (code_type,),
+    )
+    row = connection.execute(
+        "SELECT next_number FROM reservation_code_sequences WHERE code_type = ?",
+        (code_type,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"Missing reservation code sequence: {code_type}")
+    return row["next_number"] - 1
 
 
 def add_reservation_to_hashes(reservation):
@@ -326,9 +414,18 @@ def lookup_reservation(connection, key):
     if RUNTIME_DATABASE_PATH != os.path.abspath(DATABASE_PATH):
         rebuild_runtime_structures(connection)
     normalized_key = str(key).strip()
-    id_match = re.fullmatch(r"(?:[RW])?(\d+)", normalized_key, flags=re.IGNORECASE)
+    code_match = re.fullmatch(r"([RW])(\d+)", normalized_key, flags=re.IGNORECASE)
+    if code_match:
+        prefix, number = code_match.groups()
+        column = "waitlist_number" if prefix.upper() == "W" else "reservation_number"
+        return [
+            row
+            for row in RESERVATIONS_BY_ID.values()
+            if row[column] == int(number)
+        ]
+    id_match = re.fullmatch(r"\d+", normalized_key)
     if id_match:
-        reservation = RESERVATIONS_BY_ID.get(int(id_match.group(1)))
+        reservation = RESERVATIONS_BY_ID.get(int(normalized_key))
         if reservation is not None:
             return [reservation]
     return list(RESERVATIONS_BY_CONTACT.get(normalized_key, ()))
@@ -804,7 +901,6 @@ def next_prompt(conversation):
         )
         confirmation = confirmation.replace(
             "回覆「確認」送出，或回覆「取消」放棄。",
-            f"候補預估等候約 {conversation['draft_estimated_wait_minutes']} 分鐘。\n"
             "回覆「確認」登記候補，或回覆「取消」放棄。",
         )
     return confirmation
@@ -888,7 +984,7 @@ def choose_tables(free_tables, party_size):
 def create_reservation(connection, line_user_id, conversation):
     reservation_date = conversation["draft_date"]
     reservation_time = conversation["draft_time"]
-    free_tables, overlapping_groups = available_tables(
+    free_tables, _ = available_tables(
         connection, reservation_date, reservation_time
     )
     if free_tables is None:
@@ -902,31 +998,32 @@ def create_reservation(connection, line_user_id, conversation):
 
     assigned = choose_tables(free_tables, int(conversation["draft_party_size"]))
     if not assigned:
-        wait_minutes = max(10, ((overlapping_groups + 1) // 2) * 10)
         if not conversation["draft_waitlist_accepted"]:
-            conversation["draft_estimated_wait_minutes"] = wait_minutes
+            conversation["draft_estimated_wait_minutes"] = 0
             conversation["stage"] = "waitlist"
             save_conversation(connection, conversation)
             return (
-                f"目前 {reservation_time} 沒有適合的空桌，預估等候約 "
-                f"{wait_minutes} 分鐘（每 2 組約增加 10 分鐘）。\n"
-                "願意登記候補嗎？回覆「願意」等候，或回覆「取消」放棄訂位。"
+                f"目前 {reservation_time} 沒有適合的空桌。\n"
+                "願意登記候補嗎？回覆「願意」登記，或回覆「取消」放棄訂位。"
             )
         status = "waiting"
         assigned = ()
-        wait_minutes = max(
-            wait_minutes, int(conversation["draft_estimated_wait_minutes"])
-        )
+        wait_minutes = 0
     else:
         status = "confirmed"
         wait_minutes = 0
 
+    code_number = allocate_code_number(
+        connection, "waitlist" if status == "waiting" else "reservation"
+    )
+    reservation_number = code_number if status == "confirmed" else None
+    waitlist_number = code_number if status == "waiting" else None
     connection.execute(
         """INSERT INTO reservations
            (line_user_id, reservation_date, reservation_time, party_size,
             customer_name, contact, note, assigned_tables, created_at, status,
-            estimated_wait_minutes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            estimated_wait_minutes, reservation_number, waitlist_number)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             line_user_id,
             reservation_date,
@@ -939,6 +1036,8 @@ def create_reservation(connection, line_user_id, conversation):
             now_timestamp(),
             status,
             wait_minutes,
+            reservation_number,
+            waitlist_number,
         ),
     )
     reservation_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -968,11 +1067,11 @@ def create_reservation(connection, line_user_id, conversation):
         position = waitlist_position(reservation_id)
         return (
             f"已登記候補：{reservation_date} {reservation_time}，{party_size} 人。"
-            f"候補編號 {reservation_code(reservation_id, 'W')}，目前第 {position} 位。"
-            f"目前預估等候約 {wait_minutes} 分鐘；餐廳會以您提供的聯絡方式與您確認。"
+            f"候補編號 {reservation_code(code_number, 'W')}，目前第 {position} 位。"
+            "餐廳會在有空桌時依序通知候補顧客。"
         )
     response = (
-        f"訂位成功！編號 {reservation_code(reservation_id)}，"
+        f"訂位成功！編號 {reservation_code(code_number)}，"
         f"{reservation_date} {reservation_time}，{party_size} 人。"
     )
     if is_email_address(customer_contact):
@@ -1011,10 +1110,7 @@ def process_text(connection, line_user_id, text):
         )
         if not reservation:
             return "找不到可取消的訂位，請確認訂位編號。"
-        code = reservation_code(
-            reservation["id"],
-            "W" if reservation["status"] in ("waiting", "offered") else "R",
-        )
+        code = reservation_code_for(reservation)
         cancel_reservation(connection, reservation)
         return (
             f"訂位編號 {code} 已取消；"
@@ -1030,14 +1126,14 @@ def process_text(connection, line_user_id, text):
         results = []
         for row in matches:
             if row["status"] == "waiting":
-                code = reservation_code(row["id"], "W")
+                code = reservation_code_for(row)
                 position = waitlist_position(row["id"])
                 status = f"候補第 {position} 位" if position else "候補資料待更新"
             elif row["status"] == "offered":
-                code = reservation_code(row["id"], "W")
+                code = reservation_code_for(row)
                 status = "候補保留中，請回覆「確認」或「放棄」"
             else:
-                code = reservation_code(row["id"])
+                code = reservation_code_for(row)
                 status = row["status"]
             results.append(
                 f"編號 {code}｜{row['reservation_date']} {row['reservation_time']}｜"
@@ -1054,18 +1150,25 @@ def process_text(connection, line_user_id, text):
             if offered["offer_expires_at"] <= now_timestamp():
                 expire_waitlist_offers(connection)
                 return "候補保留已逾時，系統已將機會讓給下一位。"
+            reservation_number = allocate_code_number(connection, "reservation")
             connection.execute(
-                "UPDATE reservations SET status = 'confirmed', offer_expires_at = NULL WHERE id = ?",
-                (offered["id"],),
+                """UPDATE reservations SET status = 'confirmed',
+                   offer_expires_at = NULL, reservation_number = ?,
+                   waitlist_number = NULL WHERE id = ?""",
+                (reservation_number, offered["id"]),
             )
             update_reservation_hash(
-                offered["id"], status="confirmed", offer_expires_at=None
+                offered["id"],
+                status="confirmed",
+                offer_expires_at=None,
+                reservation_number=reservation_number,
+                waitlist_number=None,
             )
             schedule_reminder(
                 connection, offered["id"], offered["reservation_date"], offered["reservation_time"]
             )
             response = (
-                f"已確認遞補成功！訂位編號 {reservation_code(offered['id'])}，"
+                f"已確認遞補成功！訂位編號 {reservation_code(reservation_number)}，"
                 f"{offered['reservation_date']} {offered['reservation_time']}。"
             )
             if is_email_address(offered["contact"]):
@@ -1156,7 +1259,8 @@ def process_text(connection, line_user_id, text):
     if message == "我的訂位":
         rows = connection.execute(
             """SELECT id, reservation_date, reservation_time, party_size,
-                      customer_name, status, estimated_wait_minutes
+                      customer_name, status, estimated_wait_minutes,
+                      reservation_number, waitlist_number
                FROM reservations WHERE line_user_id = ?
                ORDER BY reservation_date, reservation_time LIMIT 10""",
             (line_user_id,),
@@ -1164,11 +1268,11 @@ def process_text(connection, line_user_id, text):
         if not rows:
             return "目前沒有您的訂位紀錄。傳送「訂位」即可開始預約。"
         return "您的訂位：\n" + "\n".join(
-            f"編號 {reservation_code(row['id'], 'W' if row['status'] in ('waiting', 'offered') else 'R')}｜"
+            f"編號 {reservation_code_for(row)}｜"
             f"{row['reservation_date']} {row['reservation_time']}｜"
             f"{row['party_size']} 人｜{row['customer_name']}｜"
             + (
-                f"候補第 {waitlist_position(row['id'])} 位（預估等候 {row['estimated_wait_minutes']} 分鐘）"
+                f"候補第 {waitlist_position(row['id'])} 位"
                 if row["status"] == "waiting"
                 else "候補待確認"
                 if row["status"] == "offered"
@@ -1252,7 +1356,7 @@ def process_text(connection, line_user_id, text):
         and conversation["draft_time"]
         and conversation["draft_party_size"]
     ):
-        free_tables, overlapping_groups = available_tables(
+        free_tables, _ = available_tables(
             connection,
             conversation["draft_date"],
             conversation["draft_time"],
@@ -1283,20 +1387,18 @@ def process_text(connection, line_user_id, text):
                     conversation["stage"] = "duplicate"
                     save_conversation(connection, conversation)
                     return (
-                        f"您已有訂位編號 {reservation_code(existing['id'])}，"
+                        f"您已有訂位編號 {reservation_code_for(existing)}，"
                         "同一天時間重疊。"
                         "仍要建立另一筆訂位嗎？回覆「確認」繼續，或「否」放棄。"
                     )
         if not choose_tables(free_tables, int(conversation["draft_party_size"])):
-            wait_minutes = max(10, ((overlapping_groups + 1) // 2) * 10)
             conversation["draft_waitlist_accepted"] = 0
-            conversation["draft_estimated_wait_minutes"] = wait_minutes
+            conversation["draft_estimated_wait_minutes"] = 0
             conversation["stage"] = "waitlist"
             save_conversation(connection, conversation)
             return (
-                f"目前 {conversation['draft_time']} 沒有適合的空桌，預估等候約 "
-                f"{wait_minutes} 分鐘（每 2 組約增加 10 分鐘）。\n"
-                "願意登記候補嗎？回覆「願意」等候，或回覆「取消」放棄訂位。"
+                f"目前 {conversation['draft_time']} 沒有適合的空桌。\n"
+                "願意登記候補嗎？回覆「願意」登記，或回覆「取消」放棄訂位。"
             )
 
     response = next_prompt(conversation)
@@ -1407,7 +1509,7 @@ def get_admin_data(reservation_date):
             if candidate and candidate["status"] == "waiting":
                 waitlists.append(
                     {
-                        "code": reservation_code(reservation_id, "W"),
+                        "code": reservation_code_for(candidate),
                         "time": queue_time,
                         "table_size": group_size,
                         "position": position,

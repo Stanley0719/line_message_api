@@ -209,7 +209,7 @@
               addCell(row, reservation.contact);
               addCell(row, reservation.assigned_tables || "待安排");
               addCell(row, reservation.status === "waiting"
-                ? `候補（約 ${reservation.estimated_wait_minutes} 分鐘）`
+                ? "候補登記中"
                 : reservation.status === "offered"
                   ? `保留中，至 ${new Date(reservation.offer_expires_at * 1000).toLocaleString()}`
                   : reservation.status === "confirmed"
