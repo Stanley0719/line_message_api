@@ -48,8 +48,8 @@ LINE webhook URL 設為服務的 `/callback`。候補通知與用餐提醒由 LI
 ### 候補佇列：`collections.deque`
 
 - **資料內容**：以 `(訂位日期, 訂位時間, 桌型)` 為 key；每個時段各有 2 人桌與 4 人桌候補 deque，元素為訂位 id。桌型依人數分組，候補資料本身留在 SQLite。
-- **選擇理由**：候補先到先服務，deque 從尾端加入、從前端遞補，不需每次排序。佇列在啟動時由 `status='waiting'` 的訂位依 id 重建。
-- **複雜度**：尾端加入與前端取出為 O(1)；查順位及刪除任意候補需在該佇列搜尋，為 O(k)，k 是該時段該桌型的候補數。
+- **選擇理由**：候補先到先服務，deque 從尾端加入，透過隊首維持 FIFO 順序，不需每次排序。佇列在啟動時由 `status='waiting'` 的訂位依 id 重建。
+- **複雜度**：尾端加入與查看隊首為 O(1)；查順位及透過 `remove_waitlist_reservation` 移除候補需要在該佇列搜尋，為 O(k)，k 是該時段該桌型的候補數。
 - **程式位置**：`build_waitlist_queues`、`enqueue_waitlist_reservation`、`waitlist_position`、`promote_waitlist`、`remove_waitlist_reservation`。
 - **重啟與保留**：SQLite 的候補狀態為持久資料；服務啟動時重建 deque。取消或遞補時同步更新資料庫和記憶體佇列。
 
@@ -71,21 +71,42 @@ LINE webhook URL 設為服務的 `/callback`。候補通知與用餐提醒由 LI
 
 ### 候補保留逾時加分功能
 
-保留截止時間存於 `reservations.offer_expires_at`，保留中的桌位由 `status='offered'` 和 `assigned_tables` 占用。scheduler 依模擬時間檢查逾時項目，通知原候補保留已逾時、釋出桌位，再從同日期、重疊時段和相同桌型的 deque 前端遞補下一位。保留到期目前以資料庫查詢檢查；提醒最小堆則專門管理用餐提醒。
+#### 保留截止時間存在哪裡？
 
-模擬時間目前只存在服務程序記憶體中；資料庫重啟重建佇列、索引和提醒堆積，但不保存模擬時鐘設定。
+當候補取得空桌時，系統將狀態設為 `offered`、把桌號寫入 `assigned_tables`，並將「當下時間 + 10 分鐘」的 Unix timestamp 存在 SQLite `reservations.offer_expires_at`。同一筆狀態也會同步更新記憶體索引 `RESERVATIONS_BY_ID`。這 10 分鐘是候補接受桌位的期限，不是預估候補等候時間。
+
+#### 怎麼找出最早到期的保留？和提醒最小堆比較
+
+目前候補保留**沒有使用最小堆，也不會只挑出單一最早項目**。排程器每 5 秒呼叫 `expire_waitlist_offers`，以目前時間作為參數執行 SQL：
+
+```sql
+SELECT ...
+FROM reservations
+WHERE status = 'offered' AND offer_expires_at <= ?
+```
+
+因此每次會一次取出「所有已到期」的保留；尚未到期的保留不會被處理。現有資料庫有 `(status, reservation_date)` 索引，但沒有專門以 `offer_expires_at` 排序／查找的索引；這個查詢不是依到期時間排序，也不能據此宣稱找到唯一「最早」的一筆。因每筆保留只維持 10 分鐘，預期同時待檢查的保留數較少，所以目前用資料庫查詢處理，避免多維護一份記憶體排程結構。
+
+相較之下，用餐提醒確實使用 `heapq` 最小堆，元素為 `(due_at, reservation_id)`：查看堆頂可在 O(1) 得知下一個提醒時間，新增及取出為 O(log n)。候補保留現行 SQL 每次查詢已到期項目，不具有上述堆頂操作特性；若未來保留量增加，可考慮為 `(status, offer_expires_at)` 建索引，或改用持久化到期佇列／最小堆。
+
+#### 逾時換下一位時，候補佇列做了哪些操作？
+
+1. `expire_waitlist_offers` 找出到期的 `offered` 訂位，把狀態改為 `expired`、清空 `assigned_tables` 和 `offer_expires_at`，同步更新 `RESERVATIONS_BY_ID`，並通知原候補保留已逾時。
+2. 釋出的日期、時段及桌型交給 `promote_waitlist`。它只檢查同日期、用餐區間重疊且桌型相符的候補 deque。
+3. 從符合條件的 deque 前端查看候補（FIFO，`queue[0]`）。若隊首資料已不存在或不再是 `waiting`，就用 `remove_waitlist_reservation` 將它從 deque 和 `WAITLIST_QUEUE_BY_RESERVATION` 移除，再檢查下一位；若桌位仍不足，則停止處理該佇列，保留候補順序。
+4. 若桌位可安排，透過 `remove_waitlist_reservation`（在 deque 中搜尋並移除，O(k)）將該候補從 deque 和反向索引移除，再改為 `offered`、分配桌號、設定新的 10 分鐘到期時間，並排入遞補通知。後面的候補仍留在 deque，順位自然往前移。
+
+目前以模擬時間測試逾時；`SIMULATED_NOW` 只存在服務程序記憶體，服務重啟後回到真實時間。SQLite 會保留保留到期資料，服務啟動時則依資料庫重建候補 deque、雜湊索引及提醒堆。
 
 ### 佇列（① 候補機制）：`collections.deque`
 
 * **用了什麼結構、裡面存什麼**：全域字典 `WAITLIST_QUEUES` 以 `(訂位日期, 訂位時間, 桌型分組)` 為 key（桌型分組依人數分為 `2` 人桌或 `4` 人桌），每個時段與桌型各對應一條 `collections.deque`，裡面存放候補訂位的資料庫主鍵 `reservation_id`；另搭配 `WAITLIST_QUEUE_BY_RESERVATION` 字典記錄 `reservation_id` 所在的 key，詳細訂位資料則持久化在 SQLite 的 `reservations` 表中。
-* **為什麼選它**：候補制度採「先登記先遞補（FIFO）」，若用一般 list（陣列）並每次依時間排序，每次新增或遞補都要 $O(k \log k)$ 排序或 $O(k)$ 搬移元素；改用雙端佇列 `deque`，新候補直接從尾端加入、釋出空桌時直接從前端取出，完全不需重新排序。
-* **主要操作的時間複雜度**：尾端加入（`append`）與前端檢視/取出（`queue[0]`、`popleft`）皆為 $O(1)$；查詢目前排第幾位（`waitlist_position`）或主動取消指定候補（`remove`）需在該時段佇列中線性搜尋，時間複雜度為 $O(k)$（$k$ 為該時段該桌型的候補人數）。
+* **為什麼選它**：候補制度採「先登記先遞補（FIFO）」，`deque` 可在尾端以 $O(1)$ 加入新候補，並以 $O(1)$ 查看隊首，不需重新排序。取消候補或遞補完成時，程式透過 `remove_waitlist_reservation` 從 deque 移除指定 ID。
+* **主要操作的時間複雜度**：尾端加入（`append`）及查看隊首（`queue[0]`）為 $O(1)$；目前實作透過 `deque.remove` 移除被取消或遞補的 ID，需搜尋該佇列，為 $O(k)$；查詢目前順位也需搜尋，為 $O(k)$（$k$ 為該時段該桌型的候補人數）。因此程式不是使用 `popleft` 作 $O(1)$ 取出。
 * **程式在哪裡**：位於 `server.py` 的 `build_waitlist_queues`（第 184–198 行）、`enqueue_waitlist_reservation`（第 229–235 行）、`remove_waitlist_reservation`（第 238–251 行）、`waitlist_position`（第 254–261 行）與 `promote_waitlist`（第 344–413 行）。
 * **遇到的問題**：記憶體中的 `deque` 在 Render 服務重啟或休眠喚醒後會清空，因此啟動時透過 `initialize_database` 呼叫 `build_waitlist_queues`，從 SQLite 撈出所有 `status = 'waiting'` 的紀錄並依 `id`（先後順序）重新建立各時段佇列；此外，當顧客在候補期間主動取消或狀態已變更時，除了更新資料庫，也會透過 `remove_waitlist_reservation` 同步從佇列移除，並在 `promote_waitlist` 取出隊首時再次驗證狀態是否仍為 `'waiting'`，避免遞補到無效紀錄。
 * **（加分功能）保留到期時間、找出最早到期與逾時換下一位**：
-* **保留到期時間存在哪裡**：當佇列前端的候補被遞補時，狀態改為 `'offered'`，並將「當下時間 + 10 分鐘（`OFFER_HOLD_SECONDS`）」的 Unix timestamp 寫入 SQLite `reservations.offer_expires_at` 欄位，同時更新記憶體雜湊表 `RESERVATIONS_BY_ID`。
-* **怎麼找出最早到期的保留**：目前實作在 `expire_waitlist_offers` 中以 SQL 查詢 `WHERE status = 'offered' AND offer_expires_at <= ?` 找出所有已逾時紀錄；與 ② 的提醒最小堆積（`heapq`，堆頂即最早到期、查詢為 $O(1)$）相比，因為同一時間處於「10 分鐘保留中」的訂位數量極少（受限於餐廳總桌數 12 桌），直接透過 `idx_reservations_status_date` 索引查詢資料庫即可快速找出到期項目，並與資料庫交易狀態保持嚴格一致。
-* **逾時換下一位時，佇列做了哪些操作**：當顧客回覆「放棄」或背景排程偵測到逾時，系統會先將該筆訂位狀態改為 `'expired'` 並清空 `assigned_tables` 與 `offer_expires_at`（該筆紀錄先前在進入 `'offered'` 時已從佇列移除），接著呼叫 `promote_waitlist` 找出同日期、用餐時段有重疊且符合釋出桌型（2 人桌或 4 人桌）的 `WAITLIST_QUEUES`，從該佇列前端 `queue[0]` 取出下一位候補，確認空桌足夠後呼叫 `remove_waitlist_reservation` 將其移出等待佇列，並設定新的 10 分鐘保留期與推播通知。
+* **細節說明**：保留資料位置、逾期 SQL 與提醒堆比較，以及逾時後 deque 的操作流程，請見本節上方「候補保留逾時加分功能」。
 
 ### 堆積（② 用餐提醒排程）：`heapq`（最小堆積）
 
@@ -111,3 +132,7 @@ LINE webhook URL 設為服務的 `/callback`。候補通知與用餐提醒由 LI
 * **用電話當 key 時，value 存什麼？同一支電話有多筆訂位時怎麼辦？**：`RESERVATIONS_BY_CONTACT` 的 value 是一個 `list`，裡面依序存放該電話對應的所有訂位資料字典（`[reservation_dict_1, reservation_dict_2, ...]`）。同一支電話在不同日期或時段建立多筆訂位時，會透過 `contact_rows.append(reservation)` 附加進同一個 `list` 中，不會互相覆蓋。
 * **怎麼判斷時間重疊？檢查一支電話的時間複雜度是多少？**：先以電話為 key 從 `RESERVATIONS_BY_CONTACT` 取出該顧客的訂位清單（雜湊查找平均 $O(1)$），接著走訪該清單中的 $k$ 筆訂位，篩選出「同一天（`reservation_date` 相同）」且狀態為有效（`confirmed`、`offered`、`waiting`）的紀錄，將新舊訂位各自換算成 90 分鐘用餐區間 `[start, end)`，以區間交集條件 `new_start < existing_end and existing_start < new_end` 判斷是否重疊。因此檢查一支電話的總時間複雜度為 $O(k)$（$k$ 通常為個位數，遠小於系統總訂位數 $N$）。
 * **「等待確認」的訂位存在哪裡？為什麼不能先佔用桌位？**：顧客在對話過程中尚未最終回覆「確認」前（包含系統提示時間重疊、詢問「仍要建立另一筆訂位嗎？」的 `stage = "duplicate"` 階段），所有輸入欄位都暫存在 SQLite 的 `reservation_conversations` 草稿資料表中（如 `draft_date`、`draft_time`、`draft_duplicate_accepted` 等），尚未寫入 `reservations` 主表，也不會執行 `choose_tables` 分配實體桌號。因為顧客隨時可能回覆「否」或「取消」放棄這筆交易，若在等待確認期間就先鎖定桌位，會導致其他真正要訂位的顧客被誤判客滿或被迫進入候補，造成幽靈佔桌與資源浪費。
+
+## 整體心得與 AI 協作說明
+
+這次實作讓我理解，訂位機器人除了收集日期、時間、人數和聯絡方式，也必須妥善處理營業時間、用餐時長、桌位分配、候補順序、取消與提醒等彼此相關的規則。我提出增加「特殊需求」欄位，讓顧客能在訂位時一併說明例如兒童餐具等需求；這是我提出的功能需求。AI 協助我修改訂位對話流程、後台呈現、測試案例及相關文件，也協助整理候補佇列、提醒堆積和查詢索引的設計說明。我再依照作業要求和實際對話結果調整需求與內容，並以測試驗證主要流程。透過這次的實作，我學到使用 AI 產生的程式和說明仍須自行檢查以及哪裡可以改得更好：特別是實際執行結果、邊界情況，以及文件描述是否與程式目前行為一致。
