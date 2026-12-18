@@ -23,7 +23,7 @@ from urllib.request import Request, urlopen
 
 
 DATABASE_PATH = os.environ.get(
-    "DATABASE_PATH", os.path.join(os.path.dirname(__file__), "meetings.db")
+    "DATABASE_PATH", os.path.join(os.path.dirname(__file__), "reservations.db")
 )
 LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "")
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "")
